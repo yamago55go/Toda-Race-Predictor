@@ -7,8 +7,6 @@ on:
         description: '出走表PDFのURL'
         required: false
         type: string
-  schedule:
-    - cron: '35 11 * * *'
 
 permissions:
   contents: write
