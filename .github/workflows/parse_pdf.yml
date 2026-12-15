@@ -1,0 +1,28 @@
+name: Parse Race PDF
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parse:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Python libraries
+        run: python3 -m pip install pdfplumber
+
+      - name: Parse PDF files
+        run: |
+          python3 scripts/parse_pdf_batch.py scripts/*.pdf
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: parsed-race-data
+          path: data/imported/
