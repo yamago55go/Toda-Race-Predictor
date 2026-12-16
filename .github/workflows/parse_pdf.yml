@@ -2,6 +2,12 @@ name: Parse Race PDF
 
 on:
   workflow_dispatch:
+    inputs:
+      race_date:
+        description: "出走表の日付（YYYYMMDD）"
+        required: true
+        default: "20261209"
+        type: string
 
 permissions:
   contents: read
@@ -15,13 +21,43 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Python libraries
-        run: python3 -m pip install pdfplumber
-
-      - name: Parse PDF files
         run: |
-          python3 scripts/parse_pdf_batch.py scripts/*.pdf
+          python3 -m pip install pdfplumber
 
-      - name: Upload results
+      - name: Extract PDF data
+        run: |
+          python3 scripts/parse_pdf_batch.py scripts/*.pdf --output data/imported
+
+      - name: Parse race cards
+        env:
+          RACE_DATE: ${{ inputs.race_date }}
+        run: |
+          if [[ ! "$RACE_DATE" =~ ^20[0-9]{6}$ ]]; then
+            echo "Invalid date"
+            exit 1
+          fi
+
+          count=0
+
+          for file in data/imported/*/coordinates.json; do
+            if [ ! -f "$file" ]; then
+              continue
+            fi
+
+            count=$((count + 1))
+
+            python3 scripts/parse_racecard.py \
+              "$file" \
+              --date "$RACE_DATE"
+          done
+
+          if [ "$count" -eq 0 ]; then
+            echo "No coordinate data found"
+            exit 1
+          fi
+
+      - name: Upload parsed data
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: parsed-race-data
