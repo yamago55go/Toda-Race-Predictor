@@ -25,7 +25,6 @@ def cell(words, x0, x1, y, tolerance=4):
 
 def parse(pages, date):
     rows = []
-    issues = []
 
     for page in pages:
         scale = 841.68 / page["width"]
@@ -76,45 +75,111 @@ def parse(pages, date):
             for anchor in anchors:
                 y = anchor["top"]
 
+                def get(x0, x1, dy=0, tol=4):
+                    return cell(
+                        words, x0, x1,
+                        y + dy, tol
+                    )
+
                 row = {
                     "date": date,
                     "race": race,
                     "boat": int(anchor["text"]),
-                    "class": cell(
-                        words, 75, 90, y + 1
+                    "class": get(75, 90, 1),
+                    "registration": get(94, 113, 0.5),
+                    "name": get(120, 205, 2),
+                    "branch": get(210, 230),
+                    "age": get(232, 248, -1),
+                    "f_l": get(251, 268),
+                    "avg_st": get(270, 287, 3),
+
+                    "national_win_rate": get(
+                        289, 308, 1
                     ),
-                    "registration": cell(
-                        words, 94, 113, y + 0.5
+                    "national_2ren": get(
+                        308, 328, 1
                     ),
-                    "name": cell(
-                        words, 120, 205, y + 2
+                    "national_3ren": get(
+                        328, 350, 1
                     ),
-                    "branch": cell(
-                        words, 210, 230, y
+
+                    "local_win_rate": get(
+                        289, 308, 11
                     ),
-                    "age": cell(
-                        words, 232, 248, y - 1
+                    "local_2ren": get(
+                        308, 328, 11
                     ),
-                    "f_l": cell(
-                        words, 251, 268, y
+                    "local_3ren": get(
+                        328, 349, 11
                     ),
-                    "avg_st": cell(
-                        words, 270, 287, y + 3
+
+                    "motor_number": get(
+                        484, 502, 4
                     ),
-                    "national_win_rate": cell(
-                        words, 289, 308, y + 1
+                    "motor_win_rate": get(
+                        502, 523, 1
                     ),
-                    "national_2ren": cell(
-                        words, 308, 328, y + 1
+                    "motor_2ren": get(
+                        502, 523, 11
                     ),
-                    "national_3ren": cell(
-                        words, 328, 350, y + 1
+
+                    "boat_number": get(
+                        563, 580, 4
+                    ),
+                    "boat_win_rate": get(
+                        580, 603, 1
+                    ),
+                    "boat_2ren": get(
+                        580, 603, 11
+                    ),
+
+                    "previous_venue": get(
+                        349, 382, 1
+                    ),
+                    "previous_results": get(
+                        349, 382, 11
+                    ),
+
+                    "meeting_results_raw": get(
+                        605, 768, 1
+                    ),
+                    "meeting_results_lower_raw": get(
+                        605, 768, 11
                     )
                 }
 
+                for course in range(1, 7):
+                    x = 424 + (course - 1) * 9.72
+
+                    row[f"course_{course}_starts"] = get(
+                        x, x + 9.72, 1
+                    )
+
+                    row[f"course_{course}_top3"] = get(
+                        x, x + 9.72, 11
+                    )
+
                 rows.append(row)
 
+    return rows
+
+
+def validate(rows):
     checks = []
+    missing = []
+
+    rate_fields = [
+        "national_win_rate",
+        "national_2ren",
+        "national_3ren",
+        "local_win_rate",
+        "local_2ren",
+        "local_3ren",
+        "motor_win_rate",
+        "motor_2ren",
+        "boat_win_rate",
+        "boat_2ren"
+    ]
 
     for race in range(1, 13):
         entries = [
@@ -151,20 +216,6 @@ def parse(pages, date):
                     f"Boat {boat}: name"
                 )
 
-            for key, maximum in [
-                ("national_win_rate", 10),
-                ("national_2ren", 100),
-                ("national_3ren", 100)
-            ]:
-                try:
-                    value = float(row[key])
-                    if not 0 <= value <= maximum:
-                        raise ValueError()
-                except ValueError:
-                    problems.append(
-                        f"Boat {boat}: {key}"
-                    )
-
             try:
                 age = int(row["age"])
                 if not 15 <= age <= 80:
@@ -174,14 +225,93 @@ def parse(pages, date):
                     f"Boat {boat}: age"
                 )
 
-            try:
-                st = float(row["avg_st"])
-                if not 0 <= st <= 50:
-                    raise ValueError()
-            except ValueError:
-                problems.append(
-                    f"Boat {boat}: avg_st"
+            st = row["avg_st"]
+
+            if st in ("-", "−", "―"):
+                missing.append({
+                    "race": race,
+                    "boat": boat,
+                    "name": row["name"],
+                    "field": "avg_st"
+                })
+                row["avg_st"] = ""
+            else:
+                try:
+                    if not 0 <= float(st) <= 50:
+                        raise ValueError()
+                except ValueError:
+                    problems.append(
+                        f"Boat {boat}: avg_st"
+                    )
+
+            for key in rate_fields:
+                value = row[key]
+
+                if value in ("-", "−", "―"):
+                    missing.append({
+                        "race": race,
+                        "boat": boat,
+                        "field": key
+                    })
+                    row[key] = ""
+                    continue
+
+                maximum = (
+                    10 if key.endswith("win_rate")
+                    else 100
                 )
+
+                try:
+                    if not 0 <= float(value) <= maximum:
+                        raise ValueError()
+                except ValueError:
+                    problems.append(
+                        f"Boat {boat}: {key}"
+                    )
+
+            for key in (
+                "motor_number",
+                "boat_number"
+            ):
+                try:
+                    if not 1 <= int(row[key]) <= 999:
+                        raise ValueError()
+                except ValueError:
+                    problems.append(
+                        f"Boat {boat}: {key}"
+                    )
+
+            for prefix in (
+                "national", "local"
+            ):
+                try:
+                    if float(
+                        row[f"{prefix}_2ren"]
+                    ) > float(
+                        row[f"{prefix}_3ren"]
+                    ):
+                        problems.append(
+                            f"Boat {boat}: {prefix} rate order"
+                        )
+                except ValueError:
+                    pass
+
+            for course in range(1, 7):
+                try:
+                    starts = int(
+                        row[f"course_{course}_starts"]
+                    )
+                    top3 = int(
+                        row[f"course_{course}_top3"]
+                    )
+
+                    if not 0 <= top3 <= starts:
+                        raise ValueError()
+
+                except ValueError:
+                    problems.append(
+                        f"Boat {boat}: course {course}"
+                    )
 
         checks.append({
             "race": race,
@@ -190,7 +320,7 @@ def parse(pages, date):
             "problems": problems
         })
 
-    return rows, checks
+    return checks, missing
 
 
 def main():
@@ -213,41 +343,46 @@ def main():
         source.read_text(encoding="utf-8")
     )
 
-    rows, checks = parse(pages, args.date)
+    rows = parse(pages, args.date)
+    checks, missing = validate(rows)
 
     out = args.output_dir or source.parent
     out.mkdir(parents=True, exist_ok=True)
 
-    fields = [
-        "date", "race", "boat", "class",
-        "registration", "name", "branch",
-        "age", "f_l", "avg_st",
-        "national_win_rate",
-        "national_2ren", "national_3ren"
-    ]
-
-    with (out / "racecard.csv").open(
-        "w", newline="", encoding="utf-8-sig"
-    ) as f:
-        writer = csv.DictWriter(
-            f, fieldnames=fields
-        )
-        writer.writeheader()
-        writer.writerows(rows)
+    if rows:
+        with (out / "racecard.csv").open(
+            "w",
+            newline="",
+            encoding="utf-8-sig"
+        ) as f:
+            writer = csv.DictWriter(
+                f,
+                fieldnames=list(rows[0].keys())
+            )
+            writer.writeheader()
+            writer.writerows(rows)
 
     report = {
         "date": args.date,
         "parsed_entries": len(rows),
+        "passed_races": sum(
+            c["structural_check"]
+            for c in checks
+        ),
+        "missing_values": missing,
         "race_checks": checks,
         "approved_for_predictions": False
     }
 
     result = json.dumps(
-        report, ensure_ascii=False, indent=2
+        report,
+        ensure_ascii=False,
+        indent=2
     )
 
     (out / "racecard_validation.json").write_text(
-        result, encoding="utf-8"
+        result,
+        encoding="utf-8"
     )
 
     print(result)
