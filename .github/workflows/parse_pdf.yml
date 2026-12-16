@@ -2,12 +2,6 @@ name: Parse Race PDF
 
 on:
   workflow_dispatch:
-    inputs:
-      race_date:
-        description: "出走表の日付（YYYYMMDD）"
-        required: true
-        default: "20261209"
-        type: string
 
 permissions:
   contents: read
@@ -26,17 +20,12 @@ jobs:
 
       - name: Extract PDF data
         run: |
-          python3 scripts/parse_pdf_batch.py scripts/*.pdf --output data/imported
+          python3 scripts/parse_pdf_batch.py \
+            scripts/*.pdf \
+            --output data/imported
 
       - name: Parse race cards
-        env:
-          RACE_DATE: ${{ inputs.race_date }}
         run: |
-          if [[ ! "$RACE_DATE" =~ ^20[0-9]{6}$ ]]; then
-            echo "Invalid date"
-            exit 1
-          fi
-
           count=0
 
           for file in data/imported/*/coordinates.json; do
@@ -44,17 +33,133 @@ jobs:
               continue
             fi
 
-            count=$((count + 1))
+            folder=$(dirname "$file")
+            race_date=$(basename "$folder")
+
+            if [[ ! "$race_date" =~ ^20[0-9]{6}$ ]]; then
+              echo "Invalid race date: $race_date"
+              exit 1
+            fi
+
+            echo "Parsing race date: $race_date"
 
             python3 scripts/parse_racecard.py \
               "$file" \
-              --date "$RACE_DATE"
+              --date "$race_date" \
+              --output-dir "$folder"
+
+            count=$((count + 1))
           done
 
           if [ "$count" -eq 0 ]; then
             echo "No coordinate data found"
             exit 1
           fi
+
+          echo "Parsed days: $count"
+
+      - name: Validate all race cards
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          root = Path("data/imported")
+          reports = sorted(
+              root.glob("*/racecard_validation.json")
+          )
+
+          days = []
+          total_entries = 0
+          total_passed = 0
+          total_errors = 0
+
+          for path in reports:
+              data = json.loads(
+                  path.read_text(encoding="utf-8")
+              )
+
+              checks = data["race_checks"]
+
+              entries = data["parsed_entries"]
+
+              passed = sum(
+                  bool(c["structural_check"])
+                  for c in checks
+              )
+
+              errors = sum(
+                  len(c["problems"])
+                  for c in checks
+              )
+
+              total_entries += entries
+              total_passed += passed
+              total_errors += errors
+
+              days.append({
+                  "date": data["date"],
+                  "entries": entries,
+                  "passed_races": passed,
+                  "errors": errors,
+                  "missing_values": len(
+                      data.get("missing_values", [])
+                  )
+              })
+
+          import_report = json.loads(
+              (root / "import_report.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          expected_dates = sorted(
+              import_report["dates"]
+          )
+
+          actual_dates = sorted(
+              d["date"] for d in days
+          )
+
+          passed_all = (
+              1 <= len(days) <= 6
+              and actual_dates == expected_dates
+              and total_entries == len(days) * 72
+              and total_passed == len(days) * 12
+              and total_errors == 0
+          )
+
+          summary = {
+              "status": (
+                  "passed" if passed_all else "failed"
+              ),
+              "total_days": len(days),
+              "total_races": len(days) * 12,
+              "total_entries": total_entries,
+              "passed_races": total_passed,
+              "total_errors": total_errors,
+              "expected_dates": expected_dates,
+              "actual_dates": actual_dates,
+              "approved_for_predictions": False,
+              "days": days
+          }
+
+          result = json.dumps(
+              summary,
+              ensure_ascii=False,
+              indent=2
+          )
+
+          (root / "batch_validation.json").write_text(
+              result,
+              encoding="utf-8"
+          )
+
+          print(result)
+
+          if not passed_all:
+              raise SystemExit(1)
+          PY
 
       - name: Upload parsed data
         if: always()
