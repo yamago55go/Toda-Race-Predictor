@@ -110,14 +110,14 @@ def parse(pages, date):
                         308, 328, 11
                     ),
                     "local_3ren": get(
-                        328, 349, 11
+                        328, 344, 11
                     ),
 
                     "motor_number": get(
                         484, 502, 4
                     ),
                     "motor_win_rate": get(
-                        502, 523, 1
+                        502, 516, 1
                     ),
                     "motor_2ren": get(
                         502, 523, 11
