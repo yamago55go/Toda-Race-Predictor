@@ -1,86 +1,257 @@
 #!/usr/bin/env python3
-"""Parse Toda official race-card pdftotext output into validated race CSV.
-
-Usage: python3 scripts/parse_racecard.py data/20261107/extracted.txt --date 20261107
-No predictions are generated. Invalid/incomplete races are flagged, never filled in.
-"""
 import argparse
 import csv
 import json
 import re
+import unicodedata
 from pathlib import Path
 
-HEADER = re.compile(r'戸\s*田\s*([０-９0-9]{1,2})\s*[ＲR]\s*締切\s*(\d{1,2})\s*[:：]\s*(\d{2})')
-# A normal upper row begins with boat number, class, registration ID, name, branch, age, ST, win rates.
-ENTRY = re.compile(
-    r'^\s*([1-6])\s+(A1|A2|B1|B2)\s+(\d{4})\s+(.+?)\s+'
-    r'(北海道|青森|岩手|宮城|秋田|山形|福島|茨城|栃木|群馬|埼玉|千葉|東京|神奈川|新潟|富山|石川|福井|山梨|長野|岐阜|静岡|愛知|三重|滋賀|京都|大阪|兵庫|奈良|和歌山|鳥取|島根|岡山|広島|山口|徳島|香川|愛媛|高知|福岡|佐賀|長崎|熊本|大分|宮崎|鹿児島|沖縄)\s+'
-    r'(\d{2})\s+(?:(F\d*|L\d*)\s+)?(\d{1,2}|-)\s+'
-    r'(\d+\.\d+|-)\s+(\d+\.\d+|-)\s+(\d+\.\d+|-)\b'
-)
-FIELDS = ['date','race','deadline','boat','class','registration','name','branch','age','f_l','avg_st','national_win_rate','national_2ren','national_3ren','source_line']
 
-def parse(text, date):
-    # Exclude prior-day results and footer, which can contain similar-looking rows.
-    text = text.split('集計期間 最近6ヶ月')[0]
-    text = text.split('2026年11月 6日(金)競走成績')[0]
-    rows, issues = [], []
-    race = None
-    deadline = None
-    for lineno, line in enumerate(text.splitlines(), 1):
-        header = HEADER.search(line)
-        if header:
-            race = int(header.group(1).translate(str.maketrans('０１２３４５６７８９','0123456789')))
-            deadline = f'{int(header.group(2)):02d}:{header.group(3)}'
-            continue
-        if race is None:
-            continue
-        m = ENTRY.match(line)
-        if m:
-            boat, cls, reg, name, branch, age, fl, st, wr, two, three = m.groups()
-            rows.append(dict(zip(FIELDS, [date, race, deadline, int(boat), cls, reg, name.strip(), branch, age, fl or '', st, wr, two, three, lineno])))
-        elif re.match(r'^\s*[1-6]\s+(?:A1|A2|B1|B2)\s+', line):
-            issues.append({'race':race,'line':lineno,'reason':'unparsed_entry','preview':line[:150]})
-    valid = []
-    for r in range(1, 13):
-        entries = [x for x in rows if x['race'] == r]
-        boats = [x['boat'] for x in entries]
+def normalize(text):
+    return unicodedata.normalize("NFKC", text)
+
+
+def cell(words, x0, x1, y, tolerance=4):
+    selected = [
+        w for w in words
+        if x0 <= w["x0"] < x1
+        and abs(w["top"] - y) <= tolerance
+    ]
+    selected.sort(key=lambda w: w["x0"])
+    return normalize(
+        "".join(w["text"] for w in selected)
+    ).strip()
+
+
+def parse(pages, date):
+    rows = []
+    issues = []
+
+    for page in pages:
+        scale = 841.68 / page["width"]
+
+        words = [
+            {
+                "text": normalize(w["text"]),
+                "x0": w["x0"] * scale,
+                "top": w["top"] * scale
+            }
+            for w in page["words"]
+        ]
+
+        headers = sorted(
+            [
+                w for w in words
+                if 120 <= w["x0"] <= 145
+                and re.fullmatch(
+                    r"(?:[1-9]|1[0-2])R",
+                    w["text"]
+                )
+            ],
+            key=lambda w: w["top"]
+        )
+
+        for i, header in enumerate(headers):
+            race = int(header["text"][:-1])
+            start = header["top"]
+
+            end = (
+                headers[i + 1]["top"]
+                if i + 1 < len(headers)
+                else start + 145
+            )
+
+            anchors = sorted(
+                [
+                    w for w in words
+                    if 55 <= w["x0"] <= 65
+                    and start < w["top"] < end
+                    and re.fullmatch(
+                        r"[1-6]", w["text"]
+                    )
+                ],
+                key=lambda w: w["top"]
+            )
+
+            for anchor in anchors:
+                y = anchor["top"]
+
+                row = {
+                    "date": date,
+                    "race": race,
+                    "boat": int(anchor["text"]),
+                    "class": cell(
+                        words, 75, 90, y + 1
+                    ),
+                    "registration": cell(
+                        words, 94, 113, y + 0.5
+                    ),
+                    "name": cell(
+                        words, 120, 205, y + 2
+                    ),
+                    "branch": cell(
+                        words, 210, 230, y
+                    ),
+                    "age": cell(
+                        words, 232, 248, y - 1
+                    ),
+                    "f_l": cell(
+                        words, 251, 268, y
+                    ),
+                    "avg_st": cell(
+                        words, 270, 287, y + 3
+                    ),
+                    "national_win_rate": cell(
+                        words, 289, 308, y + 1
+                    ),
+                    "national_2ren": cell(
+                        words, 308, 328, y + 1
+                    ),
+                    "national_3ren": cell(
+                        words, 328, 350, y + 1
+                    )
+                }
+
+                rows.append(row)
+
+    checks = []
+
+    for race in range(1, 13):
+        entries = [
+            r for r in rows
+            if r["race"] == race
+        ]
+
         problems = []
-        if len(entries) != 6 or sorted(boats) != [1,2,3,4,5,6]:
-            problems.append(f'expected boats 1-6 once; parsed {boats}')
-        for x in entries:
-            if '-' in (x['avg_st'], x['national_win_rate'], x['national_2ren'], x['national_3ren']):
-                problems.append(f"boat {x['boat']} missing statistics")
-            else:
+
+        if sorted(
+            r["boat"] for r in entries
+        ) != [1, 2, 3, 4, 5, 6]:
+            problems.append("Invalid boat count")
+
+        for row in entries:
+            boat = row["boat"]
+
+            if not re.fullmatch(
+                r"\d{4}", row["registration"]
+            ):
+                problems.append(
+                    f"Boat {boat}: registration"
+                )
+
+            if row["class"] not in (
+                "A1", "A2", "B1", "B2"
+            ):
+                problems.append(
+                    f"Boat {boat}: class"
+                )
+
+            if not row["name"]:
+                problems.append(
+                    f"Boat {boat}: name"
+                )
+
+            for key, maximum in [
+                ("national_win_rate", 10),
+                ("national_2ren", 100),
+                ("national_3ren", 100)
+            ]:
                 try:
-                    if not (0 <= float(x['national_win_rate']) <= 10 and 0 <= float(x['national_2ren']) <= 100 and 0 <= float(x['national_3ren']) <= 100):
-                        problems.append(f"boat {x['boat']} invalid statistics")
+                    value = float(row[key])
+                    if not 0 <= value <= maximum:
+                        raise ValueError()
                 except ValueError:
-                    problems.append(f"boat {x['boat']} invalid numeric format")
-        if any(x['race'] == r for x in issues):
-            problems.append('one or more unparsed entries')
-        valid.append({'race':r,'valid':not problems,'problems':problems})
-    return rows, issues, valid
+                    problems.append(
+                        f"Boat {boat}: {key}"
+                    )
+
+            try:
+                age = int(row["age"])
+                if not 15 <= age <= 80:
+                    raise ValueError()
+            except ValueError:
+                problems.append(
+                    f"Boat {boat}: age"
+                )
+
+            try:
+                st = float(row["avg_st"])
+                if not 0 <= st <= 50:
+                    raise ValueError()
+            except ValueError:
+                problems.append(
+                    f"Boat {boat}: avg_st"
+                )
+
+        checks.append({
+            "race": race,
+            "entries": len(entries),
+            "structural_check": not problems,
+            "problems": problems
+        })
+
+    return rows, checks
+
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument('input', type=Path)
-    p.add_argument('--date', required=True, help='YYYYMMDD')
-    p.add_argument('--output-dir', type=Path)
-    args = p.parse_args()
-    if not re.fullmatch(r'20\d{6}', args.date):
-        p.error('--date must be YYYYMMDD')
-    out = args.output_dir or args.input.parent
-    out.mkdir(parents=True, exist_ok=True)
-    rows, issues, checks = parse(args.input.read_text(encoding='utf-8'), args.date)
-    with (out / 'racecard.csv').open('w', newline='', encoding='utf-8-sig') as f:
-        w = csv.DictWriter(f, fieldnames=FIELDS)
-        w.writeheader()
-        w.writerows(rows)
-    report = {'date':args.date,'parsed_entries':len(rows),'valid_races':[x['race'] for x in checks if x['valid']], 'race_checks':checks,'unparsed_lines':issues}
-    (out / 'racecard_validation.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
-    print(json.dumps({'entries':len(rows),'valid_races':report['valid_races'],'output':str(out)}, ensure_ascii=False))
-    # A partial parse is useful for diagnosis, but is not approved for predictions.
+    parser = argparse.ArgumentParser()
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--date", required=True)
+    parser.add_argument(
+        "--output-dir", type=Path
+    )
+    args = parser.parse_args()
 
-if __name__ == '__main__':
+    source = args.input
+
+    if source.name == "extracted.txt":
+        source = source.with_name(
+            "coordinates.json"
+        )
+
+    pages = json.loads(
+        source.read_text(encoding="utf-8")
+    )
+
+    rows, checks = parse(pages, args.date)
+
+    out = args.output_dir or source.parent
+    out.mkdir(parents=True, exist_ok=True)
+
+    fields = [
+        "date", "race", "boat", "class",
+        "registration", "name", "branch",
+        "age", "f_l", "avg_st",
+        "national_win_rate",
+        "national_2ren", "national_3ren"
+    ]
+
+    with (out / "racecard.csv").open(
+        "w", newline="", encoding="utf-8-sig"
+    ) as f:
+        writer = csv.DictWriter(
+            f, fieldnames=fields
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+    report = {
+        "date": args.date,
+        "parsed_entries": len(rows),
+        "race_checks": checks,
+        "approved_for_predictions": False
+    }
+
+    result = json.dumps(
+        report, ensure_ascii=False, indent=2
+    )
+
+    (out / "racecard_validation.json").write_text(
+        result, encoding="utf-8"
+    )
+
+    print(result)
+
+
+if __name__ == "__main__":
     main()
