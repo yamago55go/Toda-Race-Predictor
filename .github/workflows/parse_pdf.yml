@@ -24,11 +24,6 @@ jobs:
             scripts/*.pdf \
             --output data/imported
 
-      - name: Detect meeting information
-        run: |
-          python3 scripts/detect_meeting.py \
-            --input data/imported
-
       - name: Parse race cards
         run: |
           count=0
@@ -118,19 +113,8 @@ jobs:
               )
           )
 
-          detection = json.loads(
-              (root / "meeting_detection.json").read_text(
-                  encoding="utf-8"
-              )
-          )
-
           expected_dates = sorted(
               import_report["dates"]
-          )
-
-          detected_dates = sorted(
-              d["race_date"]
-              for d in detection["days"]
           )
 
           actual_dates = sorted(
@@ -138,29 +122,30 @@ jobs:
           )
 
           passed_all = (
-              detection["status"] == "passed"
+              import_report["status"] == "success"
               and 1 <= len(days) <= 6
               and actual_dates == expected_dates
-              and actual_dates == detected_dates
               and total_entries == len(days) * 72
               and total_passed == len(days) * 12
               and total_errors == 0
+              and all(
+                  d["entries"] == 72
+                  and d["passed_races"] == 12
+                  and d["errors"] == 0
+                  for d in days
+              )
           )
 
           summary = {
               "status": (
                   "passed" if passed_all else "failed"
               ),
-              "meeting_name": detection["meeting_name"],
-              "start_date": detection["start_date"],
-              "end_date": detection["end_date"],
               "total_days": len(days),
               "total_races": len(days) * 12,
               "total_entries": total_entries,
               "passed_races": total_passed,
               "total_errors": total_errors,
               "expected_dates": expected_dates,
-              "detected_dates": detected_dates,
               "actual_dates": actual_dates,
               "approved_for_predictions": False,
               "days": days
@@ -185,43 +170,14 @@ jobs:
 
       - name: Parse meeting results
         run: |
-          START_DATE=$(python3 - <<'PY'
-          import json
-          import re
-          from pathlib import Path
-
-          path = Path(
-              "data/imported/meeting_detection.json"
-          )
-
-          data = json.loads(
-              path.read_text(encoding="utf-8")
-          )
-
-          if data["status"] != "passed":
-              raise SystemExit(1)
-
-          start_date = data["start_date"]
-
-          if not re.fullmatch(
-              r"20\d{6}", start_date
-          ):
-              raise SystemExit(1)
-
-          print(start_date)
-          PY
-          )
-
-          echo "Detected start date: $START_DATE"
-
           python3 scripts/parse_meeting_results.py \
-            --input data/imported \
-            --start-date "$START_DATE"
+            --input data/imported
 
       - name: Validate meeting results
         run: |
           python3 - <<'PY'
           import json
+          import csv
           from pathlib import Path
 
           root = Path("data/imported")
@@ -232,27 +188,11 @@ jobs:
               )
           )
 
-          detection = json.loads(
-              (root / "meeting_detection.json").read_text(
-                  encoding="utf-8"
-              )
-          )
-
           meeting = json.loads(
               (root / "meeting_validation.json").read_text(
                   encoding="utf-8"
               )
           )
-
-          expected = {
-              d["race_date"]: d["meeting_day"]
-              for d in detection["days"]
-          }
-
-          actual = {
-              d["date"]: d["meeting_day"]
-              for d in meeting["days"]
-          }
 
           print(json.dumps(
               meeting,
@@ -260,21 +200,102 @@ jobs:
               indent=2
           ))
 
+          if meeting["status"] != "parsed":
+              raise SystemExit(1)
+
           if meeting["total_days"] != basic["total_days"]:
               raise SystemExit(1)
 
           if meeting["total_entries"] != basic["total_entries"]:
               raise SystemExit(1)
 
-          if expected != actual:
-              print("Meeting day mismatch")
-              raise SystemExit(1)
-
           if meeting["total_parse_errors"] != 0:
               print("Meeting results require review")
               raise SystemExit(1)
 
-          print("Meeting results format check passed")
+          expected_dates = sorted(
+              basic["actual_dates"]
+          )
+
+          actual_dates = sorted(
+              d["date"]
+              for d in meeting["days"]
+          )
+
+          if expected_dates != actual_dates:
+              print("Race date mismatch")
+              raise SystemExit(1)
+
+          total_rows = 0
+
+          for day in meeting["days"]:
+              folder = root / day["date"]
+
+              path = (
+                  folder / "racecard_enriched.csv"
+              )
+
+              with path.open(
+                  encoding="utf-8-sig",
+                  newline=""
+              ) as f:
+                  rows = list(
+                      csv.DictReader(f)
+                  )
+
+              if len(rows) != 72:
+                  print(
+                      "Invalid entry count:",
+                      day["date"]
+                  )
+                  raise SystemExit(1)
+
+              expected_keys = {
+                  (race, boat)
+                  for race in range(1, 13)
+                  for boat in range(1, 7)
+              }
+
+              actual_keys = {
+                  (
+                      int(row["race"]),
+                      int(row["boat"])
+                  )
+                  for row in rows
+              }
+
+              if actual_keys != expected_keys:
+                  print("Invalid race or boat numbers")
+                  raise SystemExit(1)
+
+              for row in rows:
+                  if row["meeting_status"] not in (
+                      "parsed",
+                      "no_history"
+                  ):
+                      print("Invalid meeting status")
+                      raise SystemExit(1)
+
+                  if int(
+                      row["meeting_parse_errors"]
+                  ) != 0:
+                      raise SystemExit(1)
+
+              total_rows += len(rows)
+
+          if total_rows != basic["total_entries"]:
+              raise SystemExit(1)
+
+          print("All race data format checks passed")
+          print("Total entries:", total_rows)
+          print(
+              "Meeting records:",
+              meeting["total_parsed_records"]
+          )
+          print(
+              "No history entries:",
+              meeting["total_no_history_entries"]
+          )
           PY
 
       - name: Upload parsed data
