@@ -127,10 +127,10 @@ def parse(pages, date):
                         563, 580, 4
                     ),
                     "boat_win_rate": get(
-                        580, 603, 1
+                        580, 600, 1
                     ),
                     "boat_2ren": get(
-                        580, 603, 11
+                        580, 600, 11
                     ),
 
                     "previous_venue": get(
@@ -141,10 +141,10 @@ def parse(pages, date):
                     ),
 
                     "meeting_results_raw": get(
-                        605, 768, 1
+                        602, 768, 1
                     ),
                     "meeting_results_lower_raw": get(
-                        605, 768, 11
+                        602, 768, 11
                     )
                 }
 
@@ -251,6 +251,7 @@ def validate(rows):
                     missing.append({
                         "race": race,
                         "boat": boat,
+                        "name": row["name"],
                         "field": key
                     })
                     row[key] = ""
@@ -262,8 +263,19 @@ def validate(rows):
                 )
 
                 try:
+                    if key.endswith("win_rate"):
+                        pattern = r"\d{1,2}\.\d{2}"
+                    else:
+                        pattern = r"\d{1,3}\.\d"
+
+                    if not re.fullmatch(
+                        pattern, value
+                    ):
+                        raise ValueError()
+
                     if not 0 <= float(value) <= maximum:
                         raise ValueError()
+
                 except ValueError:
                     problems.append(
                         f"Boat {boat}: {key}"
