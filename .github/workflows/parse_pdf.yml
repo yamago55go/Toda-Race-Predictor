@@ -2,6 +2,12 @@ name: Parse Race PDF
 
 on:
   workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Meeting start date (YYYYMMDD)"
+        required: true
+        default: "20261209"
+        type: string
 
 permissions:
   contents: read
@@ -80,7 +86,6 @@ jobs:
               )
 
               checks = data["race_checks"]
-
               entries = data["parsed_entries"]
 
               passed = sum(
@@ -159,6 +164,53 @@ jobs:
 
           if not passed_all:
               raise SystemExit(1)
+          PY
+
+      - name: Parse meeting results
+        env:
+          START_DATE: ${{ inputs.start_date }}
+        run: |
+          python3 scripts/parse_meeting_results.py \
+            --input data/imported \
+            --start-date "$START_DATE"
+
+      - name: Validate meeting results
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          root = Path("data/imported")
+
+          basic = json.loads(
+              (root / "batch_validation.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          meeting = json.loads(
+              (root / "meeting_validation.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          print(json.dumps(
+              meeting,
+              ensure_ascii=False,
+              indent=2
+          ))
+
+          if meeting["total_days"] != basic["total_days"]:
+              raise SystemExit(1)
+
+          if meeting["total_entries"] != basic["total_entries"]:
+              raise SystemExit(1)
+
+          if meeting["total_parse_errors"] != 0:
+              print("Meeting results require review")
+              raise SystemExit(1)
+
+          print("Meeting results format check passed")
           PY
 
       - name: Upload parsed data
