@@ -8,6 +8,12 @@ from datetime import datetime
 from pathlib import Path
 
 
+SPECIAL_RANKS = (
+    "F", "L", "転", "落",
+    "失", "欠", "妨", "不", "エ"
+)
+
+
 def normalize(text):
     return unicodedata.normalize(
         "NFKC", text
@@ -18,6 +24,47 @@ def read_json(path):
     return json.loads(
         path.read_text(encoding="utf-8")
     )
+
+
+def prepare_words(page):
+    scale = 841.68 / page["width"]
+    words = []
+
+    for w in page["words"]:
+        text = normalize(w["text"])
+        x0 = w["x0"] * scale
+        x1 = w["x1"] * scale
+        top = w["top"] * scale
+
+        match = re.fullmatch(
+            r"(\d{2})([転エ])",
+            text
+        )
+
+        if (
+            match
+            and 610 <= x0 <= 750
+        ):
+            words.append({
+                "text": match.group(1),
+                "x0": x0,
+                "top": top
+            })
+
+            words.append({
+                "text": match.group(2),
+                "x0": x1 - 8.64,
+                "top": top
+            })
+
+        else:
+            words.append({
+                "text": text,
+                "x0": x0,
+                "top": top
+            })
+
+    return words
 
 
 def get_cell(words, x0, x1, y, tol=4):
@@ -54,10 +101,7 @@ def parse_result(words, x, y):
 
     valid_rank = (
         re.fullmatch(r"[1-6]", rank)
-        or rank in (
-            "F", "L", "転", "落",
-            "失", "欠", "妨", "不"
-        )
+        or rank in SPECIAL_RANKS
     )
 
     valid_course = re.fullmatch(
@@ -86,16 +130,7 @@ def parse_coordinates(pages, day_number):
     results = {}
 
     for page in pages:
-        scale = 841.68 / page["width"]
-
-        words = [
-            {
-                "text": normalize(w["text"]),
-                "x0": w["x0"] * scale,
-                "top": w["top"] * scale
-            }
-            for w in page["words"]
-        ]
+        words = prepare_words(page)
 
         headers = sorted(
             [
