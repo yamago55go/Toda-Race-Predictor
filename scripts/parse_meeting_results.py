@@ -4,7 +4,6 @@ import csv
 import json
 import re
 import unicodedata
-from datetime import datetime
 from pathlib import Path
 
 
@@ -37,14 +36,10 @@ def prepare_words(page):
         top = w["top"] * scale
 
         match = re.fullmatch(
-            r"(\d{2})([転エ])",
-            text
+            r"(\d{2})([転エ])", text
         )
 
-        if (
-            match
-            and 610 <= x0 <= 750
-        ):
+        if match and 610 <= x0 <= 750:
             words.append({
                 "text": match.group(1),
                 "x0": x0,
@@ -126,7 +121,7 @@ def parse_result(words, x, y):
     }
 
 
-def parse_coordinates(pages, day_number):
+def parse_coordinates(pages):
     results = {}
 
     for page in pages:
@@ -145,7 +140,9 @@ def parse_coordinates(pages, day_number):
         )
 
         for i, header in enumerate(headers):
-            race = int(header["text"][:-1])
+            race = int(
+                header["text"][:-1]
+            )
 
             start = header["top"]
 
@@ -173,9 +170,7 @@ def parse_coordinates(pages, day_number):
 
                 records = []
 
-                for day in range(
-                    1, day_number
-                ):
+                for day in range(1, 7):
                     x = (
                         602.4
                         + (day - 1) * 24.47
@@ -192,10 +187,7 @@ def parse_coordinates(pages, day_number):
                         if result is not None:
                             result["day"] = day
                             result["slot"] = slot
-
-                            records.append(
-                                result
-                            )
+                            records.append(result)
 
                 key = (race, boat)
 
@@ -257,31 +249,39 @@ def calculate(records):
 
     stats = {
         "meeting_starts": count,
+
         "meeting_finished": len(finished),
-        "meeting_average_rank": average(
-            ranks
-        ),
-        "meeting_win_rate": percentage(
-            sum(r == 1 for r in ranks),
-            count
-        ),
-        "meeting_2ren": percentage(
-            sum(r <= 2 for r in ranks),
-            count
-        ),
-        "meeting_3ren": percentage(
-            sum(r <= 3 for r in ranks),
-            count
-        ),
-        "meeting_average_st": average(
-            starts
-        ),
-        "meeting_abnormal_results": (
-            count - len(finished)
-        ),
-        "meeting_parse_errors": len(
-            invalid
-        ),
+
+        "meeting_average_rank":
+            average(ranks),
+
+        "meeting_win_rate":
+            percentage(
+                sum(r == 1 for r in ranks),
+                count
+            ),
+
+        "meeting_2ren":
+            percentage(
+                sum(r <= 2 for r in ranks),
+                count
+            ),
+
+        "meeting_3ren":
+            percentage(
+                sum(r <= 3 for r in ranks),
+                count
+            ),
+
+        "meeting_average_st":
+            average(starts),
+
+        "meeting_abnormal_results":
+            count - len(finished),
+
+        "meeting_parse_errors":
+            len(invalid),
+
         "meeting_status": (
             "review_required"
             if invalid
@@ -324,27 +324,12 @@ def calculate(records):
     return stats
 
 
-def process(folder, start_date):
-    race_date = datetime.strptime(
-        folder.name, "%Y%m%d"
-    ).date()
-
-    day_number = (
-        race_date - start_date
-    ).days + 1
-
-    if not 1 <= day_number <= 6:
-        raise ValueError(
-            f"Invalid meeting day: {folder.name}"
-        )
-
+def process(folder):
     pages = read_json(
         folder / "coordinates.json"
     )
 
-    records = parse_coordinates(
-        pages, day_number
-    )
+    records = parse_coordinates(pages)
 
     with (folder / "racecard.csv").open(
         encoding="utf-8-sig",
@@ -372,6 +357,7 @@ def process(folder, start_date):
 
     details = []
     error_count = 0
+    no_history_count = 0
 
     for row in rows:
         key = (
@@ -380,23 +366,22 @@ def process(folder, start_date):
         )
 
         history = records[key]
-
         stats = calculate(history)
 
-        row["meeting_day"] = day_number
         row.update(stats)
 
         error_count += stats[
             "meeting_parse_errors"
         ]
 
+        if not history:
+            no_history_count += 1
+
         details.append({
             "date": folder.name,
             "race": key[0],
             "boat": key[1],
-            "registration": row[
-                "registration"
-            ],
+            "registration": row["registration"],
             "name": row["name"],
             "records": history,
             "stats": stats
@@ -430,12 +415,13 @@ def process(folder, start_date):
 
     return {
         "date": folder.name,
-        "meeting_day": day_number,
         "entries": len(rows),
         "parsed_records": sum(
             len(d["records"])
             for d in details
         ),
+        "no_history_entries":
+            no_history_count,
         "parse_errors": error_count,
         "approved_for_predictions": False
     }
@@ -450,16 +436,7 @@ def main():
         type=Path
     )
 
-    parser.add_argument(
-        "--start-date",
-        required=True
-    )
-
     args = parser.parse_args()
-
-    start_date = datetime.strptime(
-        args.start_date, "%Y%m%d"
-    ).date()
 
     folders = sorted(
         p.parent
@@ -474,7 +451,7 @@ def main():
         )
 
     reports = [
-        process(folder, start_date)
+        process(folder)
         for folder in folders
     ]
 
@@ -485,17 +462,32 @@ def main():
 
     summary = {
         "total_days": len(reports),
+
         "total_entries": sum(
             r["entries"]
             for r in reports
         ),
+
+        "total_parsed_records": sum(
+            r["parsed_records"]
+            for r in reports
+        ),
+
+        "total_no_history_entries": sum(
+            r["no_history_entries"]
+            for r in reports
+        ),
+
         "total_parse_errors": errors,
+
         "status": (
             "review_required"
             if errors
             else "parsed"
         ),
+
         "approved_for_predictions": False,
+
         "days": reports
     }
 
@@ -506,14 +498,16 @@ def main():
     )
 
     (
-        args.input
-        / "meeting_validation.json"
+        args.input / "meeting_validation.json"
     ).write_text(
         result,
         encoding="utf-8"
     )
 
     print(result)
+
+    if errors:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
