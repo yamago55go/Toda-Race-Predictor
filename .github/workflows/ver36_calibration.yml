@@ -1,0 +1,221 @@
+name: Ver36 one-time M1 calibration
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  calibrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install HTML parser
+        run: python -m pip install requests beautifulsoup4
+      - name: Collect official historical racecards
+        run: |
+          cat > collect.py <<'PYCODE'
+          import csv, datetime as dt, json, pathlib, re, time, unicodedata
+          import requests
+          from bs4 import BeautifulSoup
+
+          OUT = pathlib.Path("ver36-calibration")
+          OUT.mkdir(exist_ok=True)
+          BASE = "https://www.boatrace.jp/owpc/pc/race/racelist"
+          # Official race-day links checked for the six meetings preceding 2026-12-09.
+          # 2026-11-20 was postponed; the meeting ended on 2026-11-24.
+          ANCHOR = "2026-12-09"
+          DATES = (
+              ["2026-12-"+str(x).zfill(2) for x in range(3,7)]
+              + ["2026-11-"+str(x).zfill(2) for x in [*range(27,31),18,19,21,22,23,24,*range(12,16),*range(6,10),1,2,3]]
+          )
+          DATES = sorted(DATES, reverse=True)
+          assert len(DATES) == 25 and all(d < ANCHOR for d in DATES)
+          FIELDS = ["全国勝率", "当地勝率", "全国平均ST", "モーター2連対率"]
+          COLUMNS = ["レース日","レース場コード","レース回","レースコード"] + [f"艇{i}_{k}" for i in range(1,7) for k in FIELDS]
+
+          def normalized(text):
+              return unicodedata.normalize("NFKC", text).strip()
+
+          def lines(cell):
+              return [normalized(x) for x in cell.stripped_strings if normalized(x)]
+
+          def value(s, maximum):
+              s = normalized(s)
+              if s in ("-", "―", "−", "–", "—", ""):
+                  return ""
+              if not re.fullmatch(r"\d+(?:\.\d+)?",s) or not 0 <= float(s) <= maximum:
+                  raise ValueError(f"Unexpected cell: {s!r}")
+              return s
+
+          def parse(html, day, race):
+              soup = BeautifulSoup(html, "html.parser")
+              # The card's first row in each boat tbody has the 8 leading cells:
+              # frame, photo, racer, F/L/ST, national, local, motor, boat.
+              candidates=[]
+              for table in soup.find_all("table"):
+                  rows={}
+                  for body in table.find_all("tbody",recursive=False):
+                      tr=body.find("tr",recursive=False)
+                      if not tr: continue
+                      cells=tr.find_all("td",recursive=False)
+                      if len(cells)<8: continue
+                      a=normalized(cells[0].get_text(strip=True))
+                      if not re.fullmatch("[1-6]",a): continue
+                      i=int(a)
+                      st,nat,local,motor=map(lines,cells[3:7])
+                      if len(st)!=3 or len(nat)!=3 or len(local)!=3 or len(motor)!=3:
+                          raise ValueError(f"Unexpected statistics layout: {day} {race}R boat {i}")
+                      if not re.fullmatch(r"F\s*\d+",st[0]) or not re.fullmatch(r"L\s*\d+",st[1]):
+                          raise ValueError(f"F/L layout mismatch: {day} {race}R boat {i}")
+                      if i in rows: raise ValueError("duplicate boat")
+                      rows[i]=[value(nat[0],10),value(local[0],10),value(st[2],1),value(motor[1],100)]
+                  if set(rows)==set(range(1,7)): candidates.append(rows)
+              if len(candidates)!=1:
+                  raise ValueError(f"Expected exactly one six-boat card, found {len(candidates)}: {day} {race}R")
+              row=dict(zip(COLUMNS[:4],[day,"02",str(race),day.replace("-","")+"02"+str(race).zfill(2)]))
+              for i,vals in candidates[0].items():
+                  row.update({f"艇{i}_{f}":v for f,v in zip(FIELDS,vals)})
+              return row
+
+          def main():
+              session=requests.Session()
+              session.headers["User-Agent"]="TodaRaceDataResearch/1.0 (one-time historical racecard collection)"
+              def get(day,race):
+                  r=session.get(BASE,params={"jcd":"02","hd":day.replace("-",""),"rno":race},timeout=25)
+                  r.raise_for_status()
+                  r.encoding="utf-8"
+                  time.sleep(1.2)
+                  return parse(r.text,day,race)
+              # Parse one independently checked sample first, rather than run 300 requests with a bad parser.
+              sample=get("2026-12-09",1)
+              expected={"艇1_全国勝率":4.33,"艇1_当地勝率":3.58,"艇1_全国平均ST":0.17,"艇1_モーター2連対率":44.05}
+              for k,v in expected.items():
+                  if not sample[k] or abs(float(sample[k])-v)>1e-7: raise ValueError(f"Sample mismatch: {k} {sample[k]} != {v}")
+              with (OUT/"official_sample.json").open("w",encoding="utf-8") as f: json.dump(sample,f,ensure_ascii=False,indent=2)
+              errors=[]
+              with (OUT/"historical_racecards.csv").open("w",encoding="utf-8-sig",newline="") as f:
+                  writer=csv.DictWriter(f,fieldnames=COLUMNS);writer.writeheader()
+                  for day in DATES:
+                      for race in range(1,13):
+                          try:
+                              writer.writerow(get(day,race))
+                              f.flush()
+                          except Exception as e:
+                              errors.append({"date":day,"race":race,"error":str(e)})
+                              print("FAILED",day,race,str(e),flush=True)
+                              # Do not silently skip errors, hammer a blocked endpoint, or approve partial calibration.
+                              (OUT/"collection_errors.json").write_text(json.dumps(errors,ensure_ascii=False,indent=2),encoding="utf-8")
+                              raise
+                      print(day,"12R collected",flush=True)
+              (OUT/"collection_errors.json").write_text("[]",encoding="utf-8")
+
+          if __name__ == "__main__": main()
+          PYCODE
+          python collect.py
+      - name: Calculate M1 with original Ver36
+        run: |
+          cat > calibrate.cjs <<'JSCODE'
+          const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+          const norm=(x,a,b)=>clamp((x-a)/(b-a),0,1);
+          function num(v){let x=parseFloat(String(v??'').replace('%',''));return Number.isFinite(x)?x:0}
+          function boatsFrom(card){
+           let bs=[];
+           for(let i=1;i<=6;i++){
+            let nat=num(card[`艇${i}_全国勝率`]), local=num(card[`艇${i}_当地勝率`]),
+                avgST=num(card[`艇${i}_全国平均ST`]), motor=num(card[`艇${i}_モーター2連対率`]),
+                ex=0, course=i;
+            let n=norm(nat,3,8),l=norm(local,3,8),st=norm(.24-avgST,0,.14),m=norm(motor,15,55),
+                exs=ex>0?norm(6.90-ex,0,.35):.5;
+            let fc=[1,.75,.54,.36,.20,.11][course-1]??.11,
+                sc=[.82,1,.84,.64,.43,.28][course-1]??.28,
+                tc=[.72,.88,1,.90,.74,.58][course-1]??.58;
+            bs.push({i,nat,local,avgST,motor,ex,course,
+              first:.30*n+.20*l+.20*st+.12*m+.08*exs+.10*fc,
+              second:.24*n+.22*l+.14*st+.17*m+.09*exs+.14*sc,
+              third:.20*n+.18*l+.10*st+.20*m+.10*exs+.22*tc});
+           }
+           return bs;
+          }
+          function permutations(bs){
+           let a=[];
+           for(let i of bs)for(let j of bs)if(j.i!==i.i)for(let k of bs)if(k.i!==i.i&&k.i!==j.i)
+             a.push({key:`${i.i}-${j.i}-${k.i}`,a:i.i,b:j.i,c:k.i,score:i.first*j.second*k.third});
+           return a.sort((x,y)=>y.score-x.score);
+          }
+          function ver8Select(bs,ranked){
+           return ranked.slice(0,10).map(x=>({...x}));
+          }
+          function baseFeat(bs,ranked){
+           let z=bs.map(b=>{
+             let n=norm(b.nat,3,8),l=norm(b.local,3,8),stx=norm(.24-b.avgST,0,.14),
+                 mx=norm(b.motor,15,55),exx=.5;
+             return {...b,stx,mx,exx};
+           });
+           let firstScores=[...bs].sort((x,y)=>y.first-x.first);
+           let total=ranked.reduce((q,x)=>q+x.score,0);
+           let top=ranked.slice(0,10), hc={};
+           top.forEach(x=>hc[x.a]=(hc[x.a]||0)+1);
+           let head=top[0].a, hb=z.find(x=>x.i===head);
+           let exbest=0; // 展示情報を使わない
+           let stbest=[...z].sort((x,y)=>y.stx-x.stx)[0].i;
+           let feat={
+            gap:(firstScores[0].first-firstScores[1].first)/Math.max(.001,firstScores[0].first),
+            mass:top.reduce((q,x)=>q+x.score,0)/(total||1),
+            conc:Math.max(...Object.values(hc))/10,
+            head1:head===1?1:0,
+            agree:(head===stbest?1:0),
+            st:hb.stx, head, course:hb.course, ex:hb.exx,
+            motor:norm(hb.motor,15,55), local:norm(hb.local,3,8),
+            exbest:head===exbest?1:0, stbest:head===stbest?1:0
+           };
+           feat.m1=1.5*feat.gap+1.1*feat.mass+.8*feat.conc+.35*feat.head1+.35*feat.agree+.2*feat.st;
+           return feat;
+          }
+          function makeThresholds(vals){
+           vals=[...vals].sort((a,b)=>b-a);
+           const at=p=>vals[Math.min(vals.length-1,Math.max(0,Math.ceil(vals.length*p)-1))];
+           return {S:at(.15),A:at(.45),B:at(.70)};
+          }
+          function gradeM1(v,k){return v>=k.S?'S':v>=k.A?'A':v>=k.B?'B':'見送り'}
+
+          const fs=require('fs');
+          const path='ver36-calibration/';
+          const content=fs.readFileSync(path+'historical_racecards.csv','utf8').replace(/^\uFEFF/,'').trim();
+          const lines=content.split(/\r?\n/);
+          const headers=lines.shift().split(',');
+          const rows=lines.map(line=>Object.fromEntries(line.split(',').map((v,i)=>[headers[i],v])));
+          if(rows.length!==300||new Set(rows.map(x=>x['レースコード'])).size!==300)throw Error('Expected 300 unique races');
+          if(rows.some(r=>r['レース日']>='2026-12-09'||r['レース場コード']!=='02'))throw Error('Invalid history date or venue');
+          const scores=rows.map(r=>{
+            const bs=boatsFrom(r),ranked=permutations(bs);
+            return {date:r['レース日'],race:r['レース回'],code:r['レースコード'],m1:baseFeat(bs,ranked).m1};
+          });
+          const k=makeThresholds(scores.map(x=>x.m1));
+          if(!Object.values(k).every(Number.isFinite))throw Error('Non-finite threshold');
+          const missing={};
+          for(const r of rows)for(const [key,value] of Object.entries(r))if(value==='')missing[key]=(missing[key]||0)+1;
+          fs.writeFileSync(path+'m1_scores.json',JSON.stringify(scores,null,2));
+          fs.writeFileSync(path+'ver36_calibration.json',JSON.stringify({
+            model:'Ver.36',source:'BOAT RACE official historical web racecards',
+            reference_date:'2026-12-09',races:rows.length,thresholds:k,
+            period:[rows.at(-1)['レース日'],rows[0]['レース日']],
+            missing,approved_for_predictions:false,
+            note:'One-time recalculation using original formula. Not the original archived threshold; comparison against the prior data source and PDF input required.'
+          },null,2));
+          console.log('Thresholds calculated for comparison (not approved):',k);
+          JSCODE
+          node calibrate.cjs
+      - name: Upload calibration files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ver36-calibration
+          path: ver36-calibration/
+          if-no-files-found: warn
