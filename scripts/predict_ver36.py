@@ -36,15 +36,28 @@ def norm(value, low, high):
     )
 
 
-def number(row, key, low, high):
+def number(
+    row, key, low, high,
+    default=None, missing=None
+):
     raw = str(
         row.get(key, "")
     ).strip().replace("%", "")
 
-    if not raw:
-        raise ValueError(
-            f"Missing value: {key}"
-        )
+    if raw in ("", "-", "－", "—"):
+        if default is None:
+            raise ValueError(
+                f"Missing value: {key}"
+            )
+
+        if missing is not None:
+            missing.append({
+                "field": key,
+                "original": raw,
+                "replacement": default
+            })
+
+        return float(default)
 
     value = float(raw)
 
@@ -63,6 +76,7 @@ def number(row, key, low, high):
 
 def make_boat(row):
     boat = int(row["boat"])
+    missing = []
 
     if not 1 <= boat <= 6:
         raise ValueError(
@@ -74,11 +88,19 @@ def make_boat(row):
     )
 
     local = number(
-        row, "local_win_rate", 0, 10
+        row,
+        "local_win_rate",
+        0, 10,
+        default=0,
+        missing=missing
     )
 
     avg_st = number(
-        row, "avg_st", 0, 50
+        row,
+        "avg_st",
+        0, 50,
+        default=17,
+        missing=missing
     ) / 100
 
     motor = number(
@@ -133,7 +155,8 @@ def make_boat(row):
         "st_score": st,
         "first": first,
         "second": second,
-        "third": third
+        "third": third,
+        "missing_values": missing
     }
 
 
@@ -361,13 +384,24 @@ def analyze_day(folder):
                 boats, ranked
             )
 
+            missing_count = sum(
+                len(b["missing_values"])
+                for b in boats
+            )
+
             results.append({
                 "date": folder.name,
                 "race": race,
                 "status": "calculated",
                 "boats": boats,
                 "features": feat,
-                "top10": ranked[:10]
+                "top10": ranked[:10],
+                "missing_value_count": (
+                    missing_count
+                ),
+                "combination_count": (
+                    len(ranked)
+                )
             })
 
         except Exception as error:
@@ -501,6 +535,17 @@ def main():
             race, history
         )
 
+    policy = {
+        "local_win_rate": 0,
+        "avg_st_seconds": 0.17,
+        "national_win_rate": (
+            "review_required"
+        ),
+        "motor_2ren": (
+            "review_required"
+        )
+    }
+
     for folder in folders:
         races = [
             r for r in all_races
@@ -511,8 +556,10 @@ def main():
             folder / "prediction_ver36.json",
             {
                 "version": VERSION,
+                "revision": "36-pdf-r2",
                 "date": folder.name,
                 "experimental": True,
+                "missing_value_policy": policy,
                 "races": races
             }
         )
@@ -527,12 +574,43 @@ def main():
         if r["status"] != "calculated"
     ]
 
+    missing_counts = {
+        "local_win_rate": 0,
+        "avg_st": 0
+    }
+
+    missing_details = []
+
+    for race in calculated:
+        for boat in race["boats"]:
+            for item in boat["missing_values"]:
+                field = item["field"]
+
+                missing_counts[field] = (
+                    missing_counts.get(field, 0)
+                    + 1
+                )
+
+                missing_details.append({
+                    "date": race["date"],
+                    "race": race["race"],
+                    "boat": boat["boat"],
+                    "name": boat["name"],
+                    **item
+                })
+
     summary = {
         "version": VERSION,
+        "revision": "36-pdf-r2",
         "total_days": len(folders),
         "total_races": len(all_races),
         "calculated_races": len(calculated),
         "review_required": len(errors),
+
+        "total_combinations": sum(
+            r["combination_count"]
+            for r in calculated
+        ),
 
         "unrated_races": sum(
             r.get("rank") == "unrated"
@@ -544,14 +622,33 @@ def main():
             for r in all_races
         ),
 
-        "errors": errors,
+        "races_with_missing_values": sum(
+            r["missing_value_count"] > 0
+            for r in calculated
+        ),
 
+        "missing_value_policy": policy,
+        "missing_value_counts": missing_counts,
+        "total_filled_values": sum(
+            missing_counts.values()
+        ),
+
+        "errors": errors,
         "approved_for_predictions": False
     }
 
     save_json(
         root / "prediction_ver36_summary.json",
         summary
+    )
+
+    save_json(
+        root / "prediction_ver36_missing_values.json",
+        {
+            "policy": policy,
+            "counts": missing_counts,
+            "details": missing_details
+        }
     )
 
     print(json.dumps(
