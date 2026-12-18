@@ -102,7 +102,7 @@ jobs:
                   )
 
               for check in checks:
-                  if check.get("structural_check") != "passed":
+                  if check.get("structural_check") is not True:
                       raise ValueError(str(check))
 
                   if check.get("problems"):
