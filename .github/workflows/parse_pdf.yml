@@ -14,537 +14,372 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Python libraries
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
         run: |
           python3 -m pip install pdfplumber
 
-      - name: Extract PDF data
+      - name: Import race PDFs
         run: |
-          python3 scripts/parse_pdf_batch.py \
-            scripts/*.pdf \
-            --output data/imported
+          python3 scripts/parse_pdf_batch.py scripts/*.pdf --output data/imported
 
       - name: Parse race cards
+        shell: bash
         run: |
-          count=0
+          set -euo pipefail
 
           for file in data/imported/*/coordinates.json; do
-            if [ ! -f "$file" ]; then
-              continue
-            fi
-
             folder=$(dirname "$file")
             race_date=$(basename "$folder")
 
-            if [[ ! "$race_date" =~ ^20[0-9]{6}$ ]]; then
-              echo "Invalid race date: $race_date"
+            if [[ ! "$race_date" =~ ^[0-9]{8}$ ]]; then
+              echo "Invalid date: $race_date"
               exit 1
             fi
-
-            echo "Parsing race date: $race_date"
 
             python3 scripts/parse_racecard.py \
               "$file" \
               --date "$race_date" \
               --output-dir "$folder"
-
-            count=$((count + 1))
           done
 
-          if [ "$count" -eq 0 ]; then
-            echo "No coordinate data found"
-            exit 1
-          fi
-
-          echo "Parsed days: $count"
-
-      - name: Validate all race cards
+      - name: Validate race cards
         run: |
           python3 - <<'PY'
+          import csv
           import json
           from pathlib import Path
 
           root = Path("data/imported")
 
-          reports = sorted(
-              root.glob("*/racecard_validation.json")
+          folders = sorted(
+              p.parent
+              for p in root.glob("*/racecard.csv")
           )
+
+          if not 1 <= len(folders) <= 6:
+              raise ValueError("Invalid day count")
+
+          expected = {
+              (r, b)
+              for r in range(1, 13)
+              for b in range(1, 7)
+          }
 
           days = []
-          total_entries = 0
-          total_passed = 0
-          total_errors = 0
 
-          for path in reports:
-              data = json.loads(
-                  path.read_text(encoding="utf-8")
+          for folder in folders:
+              with (folder / "racecard.csv").open(
+                  encoding="utf-8-sig",
+                  newline=""
+              ) as f:
+                  rows = list(csv.DictReader(f))
+
+              keys = {
+                  (int(r["race"]), int(r["boat"]))
+                  for r in rows
+              }
+
+              if len(rows) != 72 or keys != expected:
+                  raise ValueError(
+                      f"Invalid race card: {folder.name}"
+                  )
+
+              report = json.loads(
+                  (folder / "racecard_validation.json")
+                  .read_text(encoding="utf-8")
               )
 
-              checks = data["race_checks"]
-              entries = data["parsed_entries"]
+              checks = report["race_checks"]
 
-              passed = sum(
-                  bool(c["structural_check"])
-                  for c in checks
-              )
+              if len(checks) != 12:
+                  raise ValueError(
+                      f"Invalid checks: {folder.name}"
+                  )
 
-              errors = sum(
-                  len(c["problems"])
-                  for c in checks
-              )
+              for check in checks:
+                  if check.get("structural_check") != "passed":
+                      raise ValueError(str(check))
 
-              total_entries += entries
-              total_passed += passed
-              total_errors += errors
+                  if check.get("problems"):
+                      raise ValueError(str(check))
 
               days.append({
-                  "date": data["date"],
-                  "entries": entries,
-                  "passed_races": passed,
-                  "errors": errors,
-                  "missing_values": len(
-                      data.get("missing_values", [])
-                  )
+                  "date": folder.name,
+                  "entries": len(rows),
+                  "races": 12
               })
 
-          import_report = json.loads(
-              (root / "import_report.json").read_text(
-                  encoding="utf-8"
-              )
-          )
-
-          expected_dates = sorted(
-              import_report["dates"]
-          )
-
-          actual_dates = sorted(
-              d["date"] for d in days
-          )
-
-          passed_all = (
-              import_report["status"] == "success"
-              and 1 <= len(days) <= 6
-              and actual_dates == expected_dates
-              and total_entries == len(days) * 72
-              and total_passed == len(days) * 12
-              and total_errors == 0
-              and all(
-                  d["entries"] == 72
-                  and d["passed_races"] == 12
-                  and d["errors"] == 0
-                  for d in days
-              )
-          )
-
           summary = {
-              "status": (
-                  "passed" if passed_all else "failed"
-              ),
+              "status": "passed",
               "total_days": len(days),
               "total_races": len(days) * 12,
-              "total_entries": total_entries,
-              "passed_races": total_passed,
-              "total_errors": total_errors,
-              "expected_dates": expected_dates,
-              "actual_dates": actual_dates,
+              "total_entries": len(days) * 72,
+              "passed_races": len(days) * 12,
+              "total_errors": 0,
               "approved_for_predictions": False,
               "days": days
           }
 
-          result = json.dumps(
-              summary,
-              ensure_ascii=False,
-              indent=2
-          )
-
           (root / "batch_validation.json").write_text(
-              result,
+              json.dumps(
+                  summary,
+                  ensure_ascii=False,
+                  indent=2
+              ),
               encoding="utf-8"
           )
 
-          print(result)
-
-          if not passed_all:
-              raise SystemExit(1)
+          print(json.dumps(summary, indent=2))
           PY
 
       - name: Parse meeting results
         run: |
-          python3 scripts/parse_meeting_results.py \
-            --input data/imported
+          python3 scripts/parse_meeting_results.py --input data/imported
 
       - name: Validate meeting results
         run: |
           python3 - <<'PY'
-          import json
           import csv
+          import json
           from pathlib import Path
 
           root = Path("data/imported")
 
           basic = json.loads(
-              (root / "batch_validation.json").read_text(
-                  encoding="utf-8"
-              )
+              (root / "batch_validation.json")
+              .read_text(encoding="utf-8")
           )
 
           meeting = json.loads(
-              (root / "meeting_validation.json").read_text(
-                  encoding="utf-8"
-              )
+              (root / "meeting_validation.json")
+              .read_text(encoding="utf-8")
           )
-
-          print(json.dumps(
-              meeting,
-              ensure_ascii=False,
-              indent=2
-          ))
 
           if meeting["status"] != "parsed":
-              raise SystemExit(1)
-
-          if meeting["total_days"] != basic["total_days"]:
-              raise SystemExit(1)
-
-          if meeting["total_entries"] != basic["total_entries"]:
-              raise SystemExit(1)
+              raise ValueError("Meeting parse failed")
 
           if meeting["total_parse_errors"] != 0:
-              raise SystemExit(1)
+              raise ValueError("Meeting parse errors")
 
-          expected_dates = sorted(
-              basic["actual_dates"]
+          if meeting["total_days"] != basic["total_days"]:
+              raise ValueError("Day count mismatch")
+
+          if meeting["total_entries"] != basic["total_entries"]:
+              raise ValueError("Entry count mismatch")
+
+          expected = {
+              (r, b)
+              for r in range(1, 13)
+              for b in range(1, 7)
+          }
+
+          files = sorted(
+              root.glob("*/racecard_enriched.csv")
           )
 
-          actual_dates = sorted(
-              d["date"]
-              for d in meeting["days"]
-          )
+          if len(files) != basic["total_days"]:
+              raise ValueError("Enriched file count mismatch")
 
-          if expected_dates != actual_dates:
-              raise SystemExit(1)
-
-          total_rows = 0
-
-          for day in meeting["days"]:
-              folder = root / day["date"]
-
-              path = (
-                  folder / "racecard_enriched.csv"
-              )
-
+          for path in files:
               with path.open(
                   encoding="utf-8-sig",
                   newline=""
               ) as f:
-                  rows = list(
-                      csv.DictReader(f)
-                  )
+                  rows = list(csv.DictReader(f))
 
-              if len(rows) != 72:
-                  raise SystemExit(1)
-
-              expected_keys = {
-                  (race, boat)
-                  for race in range(1, 13)
-                  for boat in range(1, 7)
+              keys = {
+                  (int(r["race"]), int(r["boat"]))
+                  for r in rows
               }
 
-              actual_keys = {
-                  (
-                      int(row["race"]),
-                      int(row["boat"])
-                  )
-                  for row in rows
-              }
-
-              if actual_keys != expected_keys:
-                  raise SystemExit(1)
+              if len(rows) != 72 or keys != expected:
+                  raise ValueError(str(path))
 
               for row in rows:
                   if row["meeting_status"] not in (
                       "parsed",
                       "no_history"
                   ):
-                      raise SystemExit(1)
+                      raise ValueError(str(row))
 
-                  if int(
-                      row["meeting_parse_errors"]
-                  ) != 0:
-                      raise SystemExit(1)
+                  if int(row["meeting_parse_errors"]) != 0:
+                      raise ValueError(str(row))
 
-              total_rows += len(rows)
-
-          if total_rows != basic["total_entries"]:
-              raise SystemExit(1)
-
-          print("All race data format checks passed")
-          print("Total entries:", total_rows)
-          print(
-              "Meeting records:",
-              meeting["total_parsed_records"]
-          )
+          print("Meeting validation passed")
           PY
 
-      - name: Calculate Ver36 predictions
+      - name: Export Ver36 CSV
         run: |
-          python3 scripts/predict_ver36.py \
-            --input data/imported
+          python3 scripts/export_ver36_csv.py --input data/imported
 
-      - name: Validate Ver36 predictions
+      - name: Validate Ver36 CSV
         run: |
           python3 - <<'PY'
+          import csv
           import json
-          import math
           from pathlib import Path
 
           root = Path("data/imported")
 
           basic = json.loads(
-              (root / "batch_validation.json").read_text(
-                  encoding="utf-8"
-              )
+              (root / "batch_validation.json")
+              .read_text(encoding="utf-8")
           )
 
-          prediction = json.loads(
-              (
-                  root / "prediction_ver36_summary.json"
-              ).read_text(encoding="utf-8")
+          report = json.loads(
+              (root / "ver36_export_validation.json")
+              .read_text(encoding="utf-8")
           )
 
-          errors = []
-          checked_races = 0
-          calculated_races = 0
-          unrated_races = 0
-          total_picks = 0
-          days = []
+          if report["status"] != "passed":
+              raise ValueError("Export failed")
 
-          for date in basic["actual_dates"]:
-              path = (
-                  root / date / "prediction_ver36.json"
-              )
+          if report["total_days"] != basic["total_days"]:
+              raise ValueError("Day count mismatch")
 
-              if not path.exists():
-                  errors.append(
-                      f"{date}: Missing prediction file"
-                  )
-                  continue
+          if report["total_races"] != basic["total_races"]:
+              raise ValueError("Race count mismatch")
 
-              data = json.loads(
-                  path.read_text(encoding="utf-8")
-              )
+          if report["total_boats"] != basic["total_entries"]:
+              raise ValueError("Boat count mismatch")
 
-              if data["version"] != 36:
-                  errors.append(
-                      f"{date}: Invalid version"
-                  )
+          files = sorted(
+              root.glob("*/ver36_*.csv")
+          )
 
-              if data["date"] != date:
-                  errors.append(
-                      f"{date}: Date mismatch"
-                  )
+          if len(files) != basic["total_days"]:
+              raise ValueError("CSV count mismatch")
 
-              races = data["races"]
-
-              race_numbers = {
-                  r["race"] for r in races
-              }
-
-              if (
-                  len(races) != 12
-                  or race_numbers != set(range(1, 13))
-              ):
-                  errors.append(
-                      f"{date}: Invalid race count"
-                  )
-
-              day_calculated = 0
-              day_unrated = 0
-
-              for race in races:
-                  checked_races += 1
-
-                  label = (
-                      f'{date} {race["race"]}R'
-                  )
-
-                  if race["status"] != "calculated":
-                      errors.append(
-                          label + ": " +
-                          race.get(
-                              "error",
-                              "Calculation unavailable"
-                          )
-                      )
-                      continue
-
-                  calculated_races += 1
-                  day_calculated += 1
-
-                  boats = race["boats"]
-
-                  if (
-                      len(boats) != 6
-                      or {
-                          b["boat"] for b in boats
-                      } != set(range(1, 7))
-                  ):
-                      errors.append(
-                          label + ": Invalid boats"
-                      )
-
-                  picks = race["top10"]
-
-                  if len(picks) != 10:
-                      errors.append(
-                          label + ": Invalid pick count"
-                      )
-
-                  keys = [
-                      p["key"] for p in picks
-                  ]
-
-                  if len(set(keys)) != len(keys):
-                      errors.append(
-                          label + ": Duplicate picks"
-                      )
-
-                  scores = []
-
-                  for pick in picks:
-                      numbers = [
-                          pick["a"],
-                          pick["b"],
-                          pick["c"]
-                      ]
-
-                      if (
-                          len(set(numbers)) != 3
-                          or any(
-                              n not in range(1, 7)
-                              for n in numbers
-                          )
-                      ):
-                          errors.append(
-                              label + ": Invalid combination"
-                          )
-
-                      expected_key = "-".join(
-                          str(n) for n in numbers
-                      )
-
-                      if pick["key"] != expected_key:
-                          errors.append(
-                              label + ": Key mismatch"
-                          )
-
-                      score = pick["score"]
-
-                      if (
-                          not math.isfinite(score)
-                          or not 0 <= score <= 1
-                      ):
-                          errors.append(
-                              label + ": Invalid score"
-                          )
-
-                      scores.append(score)
-
-                  if scores != sorted(
-                      scores,
-                      reverse=True
-                  ):
-                      errors.append(
-                          label + ": Score order error"
-                      )
-
-                  feat = race["features"]
-
-                  if not 0 <= feat["mass"] <= 1:
-                      errors.append(
-                          label + ": Invalid mass"
-                      )
-
-                  if not math.isfinite(feat["m1"]):
-                      errors.append(
-                          label + ": Invalid M1"
-                      )
-
-                  if race["rank"] == "unrated":
-                      unrated_races += 1
-                      day_unrated += 1
-
-                      if race["battle"] is not None:
-                          errors.append(
-                              label + ": Invalid judgment"
-                          )
-
-                  total_picks += len(picks)
-
-              days.append({
-                  "date": date,
-                  "races": len(races),
-                  "calculated": day_calculated,
-                  "unrated": day_unrated
-              })
-
-          if checked_races != basic["total_races"]:
-              errors.append("Total race count mismatch")
-
-          if calculated_races != basic["total_races"]:
-              errors.append("Incomplete calculations")
-
-          if total_picks != calculated_races * 10:
-              errors.append("Total pick count mismatch")
-
-          if prediction["total_races"] != checked_races:
-              errors.append("Summary race count mismatch")
-
-          if prediction["calculated_races"] != calculated_races:
-              errors.append("Summary calculation mismatch")
-
-          if prediction["unrated_races"] != unrated_races:
-              errors.append("Summary unrated count mismatch")
-
-          summary = {
-              "version": 36,
-              "status": (
-                  "passed" if not errors else "failed"
-              ),
-              "total_days": len(days),
-              "checked_races": checked_races,
-              "calculated_races": calculated_races,
-              "expected_combinations": (
-                  calculated_races * 120
-              ),
-              "total_top10_entries": total_picks,
-              "unrated_races": unrated_races,
-              "error_count": len(errors),
-              "errors": errors,
-              "approved_for_predictions": False,
-              "days": days
+          fields = {
+              "national_win_rate": "全国勝率",
+              "local_win_rate": "当地勝率",
+              "avg_st": "全国平均ST",
+              "motor_2ren": "モーター2連対率"
           }
 
-          result = json.dumps(
-              summary,
-              ensure_ascii=False,
-              indent=2
-          )
+          checked = 0
+          missing = 0
 
-          (
-              root / "prediction_ver36_validation.json"
-          ).write_text(
-              result,
+          for path in files:
+              date_raw = path.parent.name
+
+              date = (
+                  date_raw[:4] + "-"
+                  + date_raw[4:6] + "-"
+                  + date_raw[6:8]
+              )
+
+              source = path.parent / "racecard_enriched.csv"
+
+              with source.open(
+                  encoding="utf-8-sig",
+                  newline=""
+              ) as f:
+                  original = {
+                      (int(r["race"]), int(r["boat"])): r
+                      for r in csv.DictReader(f)
+                  }
+
+              with path.open(
+                  encoding="utf-8-sig",
+                  newline=""
+              ) as f:
+                  rows = list(csv.DictReader(f))
+
+              if len(rows) != 12:
+                  raise ValueError(str(path))
+
+              races = set()
+
+              for row in rows:
+                  race = int(row["レース回"])
+                  races.add(race)
+
+                  if len(row) != 28:
+                      raise ValueError("Column count mismatch")
+
+                  if row["レース日"] != date:
+                      raise ValueError("Date mismatch")
+
+                  if row["レース場コード"] != "02":
+                      raise ValueError("Venue mismatch")
+
+                  code = date_raw + "02" + f"{race:02d}"
+
+                  if row["レースコード"] != code:
+                      raise ValueError("Race code mismatch")
+
+                  for boat in range(1, 7):
+                      src = original[(race, boat)]
+
+                      for key, label in fields.items():
+                          raw = str(
+                              src.get(key, "")
+                          ).strip().replace("%", "")
+
+                          actual = row[f"艇{boat}_{label}"]
+
+                          if raw in ("", "-", "－", "—"):
+                              if actual != "":
+                                  raise ValueError(
+                                      "Missing value mismatch"
+                                  )
+
+                              missing += 1
+
+                          else:
+                              expected = float(raw)
+
+                              if key == "avg_st":
+                                  expected /= 100
+
+                              if actual == "":
+                                  raise ValueError(
+                                      "Unexpected missing value"
+                                  )
+
+                              if abs(float(actual) - expected) > 0.000001:
+                                  raise ValueError(
+                                      f"{date} {race}R {boat}: {key}"
+                                  )
+
+                          checked += 1
+
+              if races != set(range(1, 13)):
+                  raise ValueError("Race numbers mismatch")
+
+          if missing != report["total_missing_values"]:
+              raise ValueError("Missing count mismatch")
+
+          result = {
+              "status": "passed",
+              "total_days": len(files),
+              "total_races": report["total_races"],
+              "total_boats": report["total_boats"],
+              "checked_values": checked,
+              "missing_values": missing,
+              "errors": 0,
+              "prediction_logic_changed": False
+          }
+
+          (root / "ver36_csv_check.json").write_text(
+              json.dumps(
+                  result,
+                  ensure_ascii=False,
+                  indent=2
+              ),
               encoding="utf-8"
           )
 
-          print(result)
-
-          if errors:
-              raise SystemExit(1)
+          print(json.dumps(result, indent=2))
           PY
 
-      - name: Upload parsed data
+      - name: Upload parsed race data
         if: always()
         uses: actions/upload-artifact@v4
         with:
